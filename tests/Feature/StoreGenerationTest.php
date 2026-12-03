@@ -360,3 +360,32 @@ test('missing provider credentials do not create a pending generation', function
     $this->assertDatabaseCount('generations', 0);
     Http::assertNothingSent();
 });
+
+test('client supplied monetary values cannot replace server calculated provider pricing', function () {
+    Http::fake([
+        'https://pixelforge.test/v1/pricing' => Http::response($this->pricing),
+        'https://pixelforge.test/v1/generations' => Http::response($this->queued, 202),
+    ]);
+
+    $this->actingAs(User::factory()->create())->from(route('generations.index'))
+        ->post(route('generations.store'), [
+            'prompt' => 'Draw a fox',
+            'size' => '1536x1024',
+            'quality' => 'high',
+            'reference_images' => ['https://example.com/style.png', 'http://example.com/pose.png'],
+            'estimated_user_charge_nanodollars' => '1',
+            'estimated_provider_cost_nanodollars' => '1',
+            'actual_user_charge_nanodollars' => '0',
+            'rates' => ['output_tokens' => '0'],
+        ])->assertStatus(303)->assertSessionHasNoErrors();
+
+    $generation = Generation::query()->sole();
+    expect($generation->estimated_provider_cost_nanodollars)->toBe(329_565_000)
+        ->and($generation->estimated_user_charge_nanodollars)->toBe(411_956_250)
+        ->and($generation->actual_user_charge_nanodollars)->toBeNull()
+        ->and($generation->rates)->toBe($this->rates);
+
+    Http::assertSent(fn (Request $request) => $request->url() === 'https://pixelforge.test/v1/generations'
+        && ! isset($request->data()['estimated_user_charge_nanodollars'])
+        && ! isset($request->data()['rates']));
+});

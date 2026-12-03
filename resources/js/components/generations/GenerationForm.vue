@@ -38,18 +38,15 @@ const preview = useHttp<
     { estimated_user_charge_nanodollars: string }
 >(defaults);
 const estimatedCharge = ref<string | null>(null);
+const estimatedInputs = ref<string | null>(null);
+const estimateErrors = ref<Record<string, string>>({});
+const submitting = ref(false);
 const estimating = ref(false);
 const estimateUnavailable = ref(false);
 const estimateRetry = ref(0);
 const generationError = ref<string>();
 const promptLength = computed(() => [...generationForm.prompt].length);
 const promptTooLong = computed(() => promptLength.value > 4000);
-const canSubmit = computed(
-    () =>
-        generationForm.prompt.trim() !== '' &&
-        !promptTooLong.value &&
-        !generationForm.processing,
-);
 const references = computed(() =>
     generationForm.reference_images
         .map((url, index) => ({ url: url.trim(), index }))
@@ -65,6 +62,36 @@ function payload(): GenerationFields {
     };
 }
 
+// Keep the raw inputs in the key: even an edit during the debounce window
+// immediately makes the previous estimate ineligible for submission.
+const pricingInputs = computed(() =>
+    JSON.stringify({
+        prompt: generationForm.prompt,
+        size: generationForm.size,
+        quality: generationForm.quality,
+        reference_images: generationForm.reference_images,
+    }),
+);
+const fieldErrors = computed<Record<string, string | undefined>>(() => ({
+    ...generationForm.errors,
+    ...estimateErrors.value,
+}));
+const hasEstimateErrors = computed(
+    () => Object.keys(estimateErrors.value).length > 0,
+);
+const canSubmit = computed(
+    () =>
+        generationForm.prompt.trim() !== '' &&
+        !promptTooLong.value &&
+        !submitting.value &&
+        !generationForm.processing &&
+        !estimating.value &&
+        !estimateUnavailable.value &&
+        Object.keys(fieldErrors.value).length === 0 &&
+        estimatedCharge.value !== null &&
+        estimatedInputs.value === pricingInputs.value,
+);
+
 function referenceError(index: number) {
     const submittedIndex = references.value.findIndex(
         (reference) => reference.index === index,
@@ -72,25 +99,23 @@ function referenceError(index: number) {
 
     return submittedIndex < 0
         ? undefined
-        : generationForm.errors[`reference_images.${submittedIndex}`];
+        : fieldErrors.value[`reference_images.${submittedIndex}`];
 }
 
 watch(
-    () => generationForm.processing,
+    () => submitting.value || generationForm.processing,
     (value) => emit('submitting', value),
     { flush: 'sync' },
 );
 
 watch(
-    () => [
-        generationForm.prompt,
-        generationForm.size,
-        generationForm.quality,
-        ...generationForm.reference_images,
-        estimateRetry.value,
-    ],
+    [pricingInputs, estimateRetry],
     (_, __, onCleanup) => {
         estimatedCharge.value = null;
+        estimatedInputs.value = null;
+        estimateErrors.value = {};
+        generationForm.clearErrors();
+        generationError.value = undefined;
         estimateUnavailable.value = false;
         estimating.value =
             generationForm.prompt.trim() !== '' && !promptTooLong.value;
@@ -99,16 +124,33 @@ watch(
             return;
         }
 
+        const inputs = pricingInputs.value;
+        const fields = payload();
         let stale = false;
         const timer = setTimeout(async () => {
             try {
-                preview.transform(payload);
-                const result = await preview.post(estimate.url());
+                // Snapshot the payload before waiting; never send a later edit
+                // under an earlier request's identity.
+                preview.transform(() => fields);
+                const result = await preview.post(estimate.url(), {
+                    onError: (errors) => {
+                        if (!stale) {
+                            estimateErrors.value = errors;
+                        }
+                    },
+                });
 
-                if (!stale) {
+                if (!stale && inputs === pricingInputs.value) {
+                    const charge = result?.estimated_user_charge_nanodollars;
                     estimatedCharge.value =
-                        result?.estimated_user_charge_nanodollars ?? null;
-                    estimateUnavailable.value = estimatedCharge.value === null;
+                        typeof charge === 'string' && /^\d+$/.test(charge)
+                            ? charge
+                            : null;
+                    estimatedInputs.value =
+                        estimatedCharge.value === null ? null : inputs;
+                    estimateUnavailable.value =
+                        estimatedCharge.value === null &&
+                        !hasEstimateErrors.value;
                 }
             } catch {
                 if (!stale) {
@@ -127,6 +169,7 @@ watch(
             preview.cancel();
         });
     },
+    { flush: 'sync' },
 );
 
 function removeReference(index: number) {
@@ -146,6 +189,7 @@ function submit() {
     }
 
     generationError.value = undefined;
+    submitting.value = true;
     generationForm.transform(payload).post(store.url(), {
         preserveScroll: true,
         onError: (errors) => {
@@ -158,6 +202,9 @@ function submit() {
         },
         onSuccess: () => {
             generationForm.reset('prompt', 'reference_images');
+        },
+        onFinish: () => {
+            submitting.value = false;
         },
     });
 }
@@ -185,8 +232,7 @@ function submit() {
                             placeholder="Describe the image you want to generate"
                             aria-describedby="generation-prompt-count generation-prompt-error"
                             :aria-invalid="
-                                promptTooLong ||
-                                Boolean(generationForm.errors.prompt)
+                                promptTooLong || Boolean(fieldErrors.prompt)
                             "
                             class="min-h-28 w-full rounded-md border border-input bg-transparent px-3 py-2 text-base shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 aria-invalid:border-destructive md:text-sm dark:bg-input/30"
                         />
@@ -198,7 +244,7 @@ function submit() {
                                 :message="
                                     promptTooLong
                                         ? 'Use 4,000 characters or fewer.'
-                                        : generationForm.errors.prompt
+                                        : fieldErrors.prompt
                                 "
                             />
                             <p
@@ -217,9 +263,7 @@ function submit() {
                                 <SelectTrigger
                                     id="generation-size"
                                     aria-describedby="generation-size-error"
-                                    :aria-invalid="
-                                        Boolean(generationForm.errors.size)
-                                    "
+                                    :aria-invalid="Boolean(fieldErrors.size)"
                                     class="w-full"
                                 >
                                     <SelectValue />
@@ -238,7 +282,7 @@ function submit() {
                             </Select>
                             <InputError
                                 id="generation-size-error"
-                                :message="generationForm.errors.size"
+                                :message="fieldErrors.size"
                             />
                         </div>
                         <div class="space-y-2">
@@ -247,9 +291,7 @@ function submit() {
                                 <SelectTrigger
                                     id="generation-quality"
                                     aria-describedby="generation-quality-error"
-                                    :aria-invalid="
-                                        Boolean(generationForm.errors.quality)
-                                    "
+                                    :aria-invalid="Boolean(fieldErrors.quality)"
                                     class="w-full"
                                 >
                                     <SelectValue />
@@ -264,7 +306,7 @@ function submit() {
                             </Select>
                             <InputError
                                 id="generation-quality-error"
-                                :message="generationForm.errors.quality"
+                                :message="fieldErrors.quality"
                             />
                         </div>
                     </div>
@@ -319,9 +361,7 @@ function submit() {
                                 :message="referenceError(index)"
                             />
                         </div>
-                        <InputError
-                            :message="generationForm.errors.reference_images"
-                        />
+                        <InputError :message="fieldErrors.reference_images" />
                         <Button
                             v-if="generationForm.reference_images.length < 4"
                             type="button"
@@ -354,9 +394,11 @@ function submit() {
                     </p>
                     <p v-else class="text-sm text-muted-foreground">
                         {{
-                            estimateUnavailable
-                                ? 'Estimate unavailable. Check the form or retry.'
-                                : 'Enter a prompt to see an estimate.'
+                            hasEstimateErrors
+                                ? 'Check the highlighted fields to get an estimate.'
+                                : estimateUnavailable
+                                  ? 'Estimate unavailable. Please retry.'
+                                  : 'Enter a prompt to see an estimate.'
                         }}
                     </p>
                     <Button
